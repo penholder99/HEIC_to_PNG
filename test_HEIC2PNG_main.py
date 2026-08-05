@@ -132,6 +132,7 @@ class ConverterTests(unittest.TestCase):
         self.assertEqual(command[-1], str(png_path))
         self.assertIn("--zopfli", command)
         self.assertIn("--alpha", command)
+        self.assertNotIn("timeout", run.call_args.kwargs)
 
     def test_equal_or_larger_candidate_preserves_original(self):
         png_path = self.root / "photo.png"
@@ -199,15 +200,46 @@ class ConverterTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "10 or newer"):
                 converter.resolve_oxipng()
 
-    def test_missing_optimizer_aborts_main_before_directory_changes(self):
+    def test_conversion_runs_without_resolving_oxipng(self):
         heic_path = self.root / "source.heic"
-        heic_path.write_bytes(b"untouched")
+        Image.new("RGB", (8, 8), "navy").save(heic_path, "PNG")
+        with mock.patch.object(converter, "resolve_oxipng", side_effect=AssertionError("should not be called")):
+            exit_code = converter.run_conversion(self.root)
+
+        self.assertEqual(exit_code, 0)
+        self.assertFalse(heic_path.exists())
+        self.assertTrue((self.root / "source.png").exists())
+        self.assertTrue((self.root / converter.CONVERTED_FOLDER_NAME / "source.heic").exists())
+
+    def test_missing_optimizer_aborts_optimization_before_directory_changes(self):
+        png_path = self.root / "source.png"
+        self.create_png(png_path)
+        original_bytes = png_path.read_bytes()
         with mock.patch.object(converter.shutil, "which", return_value=None):
-            exit_code = converter.main(self.root, "definitely-missing-oxipng")
+            exit_code = converter.run_optimization(self.root, "definitely-missing-oxipng")
 
         self.assertEqual(exit_code, 1)
-        self.assertTrue(heic_path.exists())
+        self.assertEqual(png_path.read_bytes(), original_bytes)
         self.assertFalse((self.root / converter.CONVERTED_FOLDER_NAME).exists())
+
+    def test_cli_modes_dispatch_with_directory_and_oxipng_path(self):
+        with mock.patch.object(converter, "run_conversion", return_value=0) as run_conversion:
+            self.assertEqual(converter.main(["convert", str(self.root)]), 0)
+        run_conversion.assert_called_once_with(str(self.root))
+
+        with mock.patch.object(converter, "run_optimization", return_value=0) as run_optimization:
+            self.assertEqual(
+                converter.main(["optimize", str(self.root), "--oxipng-path", "C:\\Tools\\oxipng.exe"]),
+                0,
+            )
+        run_optimization.assert_called_once_with(str(self.root), "C:\\Tools\\oxipng.exe")
+
+    def test_cli_without_mode_prompts_for_workflow_and_directory(self):
+        with mock.patch.object(converter, "prompt_for_workflow", return_value="convert"), mock.patch.object(
+            converter, "run_conversion", return_value=0
+        ) as run_conversion:
+            self.assertEqual(converter.main([]), 0)
+        run_conversion.assert_called_once_with(None)
 
     def test_conversion_keeps_icc_but_drops_exif(self):
         heic_path = self.root / "source.heic"

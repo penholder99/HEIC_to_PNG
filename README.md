@@ -1,30 +1,42 @@
 # HEIC to PNG
 
-Converts HEIC images under a selected directory to lossless PNG files and records the results in a timestamped CSV log.
+Provides separate workflows for fast HEIC-to-PNG conversion and maximum lossless PNG space savings. Each run records its results in a timestamped CSV log.
 
 ## Setup
 
 ```powershell
 python -m pip install Pillow pillow-heif
+```
+
+Only the PNG optimization workflow needs OxiPNG. Install version 10 or newer on Windows with:
+
+```powershell
 winget install Shssoichiro.Oxipng
 ```
 
-OxiPNG 10 or newer must be available on `PATH`. If it is installed elsewhere, set
-`OXIPNG_PATH` to the executable's path before running the converter.
+Open a new terminal after installation, then confirm it is available with `oxipng --version`. If it is installed outside `PATH`, set `OXIPNG_PATH` or pass `--oxipng-path "C:\path\to\oxipng.exe"` to the optimization command.
 
 ## Run
 
+### Fast HEIC-to-PNG conversion
+
 ```powershell
-python HEIC2PNG_main.py
+python HEIC2PNG_main.py convert "C:\Photos"
 ```
 
-The terminal prompts for the source directory. After the first run, it offers to reuse the last valid directory, stored under `%LOCALAPPDATA%\HEIC2PNG` on Windows.
+This converts HEIC files only; it does not require OxiPNG and does not perform the slower PNG optimization pass. PNG files are written beside their source images. After a successful conversion, or when a current PNG already exists, the original HEIC is moved into `Converted HEIC` while preserving its relative directory structure.
 
-PNG files are written beside their source images. After a successful conversion, or when a current PNG already exists, the original HEIC is moved into `Converted HEIC` while preserving its relative directory structure.
+### Maximum PNG space savings
 
-After conversion, every PNG under the selected directory is optimized with OxiPNG's maximum lossless preset and Zopfli compression. The `Converted HEIC` archive is excluded. Display-related metadata such as color profiles is retained, while safely removable metadata such as EXIF location and text is discarded. An optimized file replaces the existing PNG only when it is valid, visually equivalent, and smaller. The CSV log reports per-file and total storage savings as well as conversion and optimization errors.
+```powershell
+python HEIC2PNG_main.py optimize "C:\Photos"
+```
 
-Optimization favors file size over speed and may take a long time for large photo collections. Fully transparent pixels may have their invisible RGB values normalized by OxiPNG; visible pixels and transparency are preserved.
+This scans existing PNG files recursively and optimizes them with OxiPNG's maximum lossless preset and Zopfli compression. There is no per-file time limit, so it may take a long time for large collections. The `Converted HEIC` archive is excluded. Display-related metadata such as color profiles is retained, while safely removable metadata such as EXIF location and text is discarded. An optimized file replaces the existing PNG only when it is valid, visually equivalent, and smaller.
+
+Both commands accept an optional directory. When it is omitted, the terminal prompts for the source directory and offers to reuse the last valid directory, stored under `%LOCALAPPDATA%\HEIC2PNG` on Windows. Running `python HEIC2PNG_main.py` with no subcommand first prompts you to choose either workflow.
+
+Fully transparent pixels may have their invisible RGB values normalized by OxiPNG; visible pixels and transparency are preserved.
 
 ## Test
 

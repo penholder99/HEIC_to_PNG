@@ -1,3 +1,4 @@
+import argparse
 import csv
 import os
 import re
@@ -504,9 +505,10 @@ def write_enhanced_log(
     start_time: datetime,
     directory_path: Path,
     statistics: RunStatistics,
+    workflow: str = "conversion",
 ) -> Path:
     timestamp = start_time.strftime("%Y%m%d_%H%M%S")
-    log_path = directory_path / f"{timestamp}_HEIC2PNG_Enhanced_Log.csv"
+    log_path = directory_path / f"{timestamp}_HEIC2PNG_{workflow.title()}_Log.csv"
     end_time = datetime.now()
     duration = end_time - start_time
     duration_seconds = max(duration.total_seconds(), 0.001)
@@ -514,7 +516,7 @@ def write_enhanced_log(
 
     with log_path.open("w", newline="", encoding="utf-8") as csv_file:
         writer = csv.writer(csv_file)
-        writer.writerow([f"HEIC to PNG Conversion Log - Generated: {end_time.isoformat()}"])
+        writer.writerow([f"HEIC2PNG {workflow.title()} Log - Generated: {end_time.isoformat()}"])
         writer.writerow([f"Total Processing Time: {duration}"])
         writer.writerow([f"System: {CPU_COUNT} CPUs"])
         writer.writerow([f"Workers: {MAX_WORKERS}"])
@@ -572,17 +574,22 @@ def write_enhanced_log(
     return log_path
 
 
-def main(directory_path: Path | None = None, oxipng_path: str | None = None) -> int:
-    try:
-        directory_path = directory_path or prompt_for_directory()
-    except (EOFError, KeyboardInterrupt):
-        print("\nConversion cancelled.")
-        return 1
+def resolve_directory(directory_path: Path | str | None = None) -> Path:
+    if directory_path is None:
+        return prompt_for_directory()
+    resolved_path = normalize_directory(str(directory_path))
+    if not resolved_path.is_dir():
+        raise ValueError(f"Folder not found: {resolved_path}")
+    return resolved_path
 
+
+def run_conversion(directory_path: Path | str | None = None) -> int:
     try:
-        oxipng_path = resolve_oxipng(oxipng_path)
-    except RuntimeError as error:
-        print(f"Error: {error}")
+        directory_path = resolve_directory(directory_path)
+    except (EOFError, KeyboardInterrupt, ValueError) as error:
+        if str(error):
+            print(f"Error: {error}")
+        print("\nConversion cancelled.")
         return 1
 
     start_time = datetime.now()
@@ -591,7 +598,6 @@ def main(directory_path: Path | None = None, oxipng_path: str | None = None) -> 
     print(f"Started: {start_time.strftime('%Y-%m-%d %H:%M:%S')}")
     print(f"Root directory: {directory_path}")
     print(f"Workers: {MAX_WORKERS}")
-    print(f"PNG optimizer: {oxipng_path}")
     print(f"Converted files destination: {converted_folder_path}")
 
     try:
@@ -605,9 +611,7 @@ def main(directory_path: Path | None = None, oxipng_path: str | None = None) -> 
     print("\nScan Results:")
     print(f"HEIC files found: {total_heic_files:,}")
     print(f"Existing PNG files: {png_count:,}")
-    conversion_line_budget, optimization_line_budget = allocate_progress_line_budgets(
-        bool(total_heic_files), bool(png_count or total_heic_files)
-    )
+    conversion_line_budget, _ = allocate_progress_line_budgets(bool(total_heic_files), False)
     progress_reporter = ProgressReporter()
 
     if total_heic_files:
@@ -646,21 +650,9 @@ def main(directory_path: Path | None = None, oxipng_path: str | None = None) -> 
     else:
         print("No HEIC files found.")
 
-    png_files = scan_png_files(directory_path)
-    print(f"\nStarting maximum lossless optimization of {len(png_files):,} PNG file(s)...")
-    progress_reporter.start_phase("Optimizing PNGs", len(png_files), optimization_line_budget)
-    png_bytes_saved = 0
-    for png_index, png_path in enumerate(png_files, start=1):
-        optimization_result = optimize_png(png_path, oxipng_path)
-        all_results.append(optimization_result)
-        png_bytes_saved += optimization_result.bytes_saved
-        saved_mb = png_bytes_saved / (1024 * 1024)
-        progress_reporter.update(png_index, f"Space saved: {saved_mb:.2f} MB")
-    progress_reporter.finish_phase()
-
     statistics = summarize_results(all_results)
     try:
-        log_path = write_enhanced_log(all_results, start_time, directory_path, statistics)
+        log_path = write_enhanced_log(all_results, start_time, directory_path, statistics, "conversion")
     except OSError as error:
         print(f"Error writing conversion log: {error}")
         return 1
@@ -677,14 +669,6 @@ def main(directory_path: Path | None = None, oxipng_path: str | None = None) -> 
     print(f"Files processed: {total_heic_files:,}")
     print(f"HEIC data processed: {statistics.heic_size_mb:.2f} MB")
     print(f"Average HEIC speed: {statistics.heic_size_mb / duration_seconds:.2f} MB/s")
-    print(f"PNGs examined: {len(png_files):,}")
-    print(f"PNG original size: {statistics.png_original_bytes / (1024 * 1024):.2f} MB")
-    print(f"PNG final size: {statistics.png_final_bytes / (1024 * 1024):.2f} MB")
-    print(f"PNG space saved: {statistics.png_bytes_saved / (1024 * 1024):.2f} MB")
-    png_savings_percent = (
-        (statistics.png_bytes_saved / statistics.png_original_bytes) * 100 if statistics.png_original_bytes else 0
-    )
-    print(f"PNG savings: {png_savings_percent:.2f}%")
     print(f"Log saved: {log_path}")
     print(f"HEIC files moved to: {converted_folder_path}")
     print("\nDetailed Statistics:")
@@ -699,6 +683,107 @@ def main(directory_path: Path | None = None, oxipng_path: str | None = None) -> 
 
     print("Conversion completed. Check the log file for detailed results.")
     return 1 if error_count else 0
+
+
+def run_optimization(directory_path: Path | str | None = None, oxipng_path: str | None = None) -> int:
+    try:
+        directory_path = resolve_directory(directory_path)
+    except (EOFError, KeyboardInterrupt, ValueError) as error:
+        if str(error):
+            print(f"Error: {error}")
+        print("\nOptimization cancelled.")
+        return 1
+
+    try:
+        oxipng_path = resolve_oxipng(oxipng_path)
+    except RuntimeError as error:
+        print(f"Error: {error}")
+        return 1
+
+    start_time = datetime.now()
+    print("Starting PNG Space-Saving Optimizer")
+    print(f"Started: {start_time.strftime('%Y-%m-%d %H:%M:%S')}")
+    print(f"Root directory: {directory_path}")
+    print(f"PNG optimizer: {oxipng_path}")
+
+    try:
+        png_files = scan_png_files(directory_path)
+    except OSError as error:
+        print(f"Error scanning the source directory: {error}")
+        return 1
+
+    print(f"\nStarting maximum lossless optimization of {len(png_files):,} PNG file(s)...")
+    _, optimization_line_budget = allocate_progress_line_budgets(False, bool(png_files))
+    progress_reporter = ProgressReporter()
+    progress_reporter.start_phase("Optimizing PNGs", len(png_files), optimization_line_budget)
+    all_results = []
+    png_bytes_saved = 0
+    for png_index, png_path in enumerate(png_files, start=1):
+        optimization_result = optimize_png(png_path, oxipng_path)
+        all_results.append(optimization_result)
+        png_bytes_saved += optimization_result.bytes_saved
+        progress_reporter.update(png_index, f"Space saved: {png_bytes_saved / (1024 * 1024):.2f} MB")
+    progress_reporter.finish_phase()
+
+    statistics = summarize_results(all_results)
+    try:
+        log_path = write_enhanced_log(all_results, start_time, directory_path, statistics, "optimization")
+    except OSError as error:
+        print(f"Error writing optimization log: {error}")
+        return 1
+
+    duration = datetime.now() - start_time
+    error_count = statistics.counts.get("errors", 0)
+    completion_message = "OPTIMIZATION COMPLETED WITH ERRORS" if error_count else "OPTIMIZATION COMPLETED SUCCESSFULLY"
+    print(f"\n{'=' * 70}\n{completion_message}\n{'=' * 70}")
+    print(f"Total duration: {duration}")
+    print(f"PNGs examined: {len(png_files):,}")
+    print(f"PNG original size: {statistics.png_original_bytes / (1024 * 1024):.2f} MB")
+    print(f"PNG final size: {statistics.png_final_bytes / (1024 * 1024):.2f} MB")
+    print(f"PNG space saved: {statistics.png_bytes_saved / (1024 * 1024):.2f} MB")
+    savings_percent = (statistics.png_bytes_saved / statistics.png_original_bytes) * 100 if statistics.png_original_bytes else 0
+    print(f"PNG savings: {savings_percent:.2f}%")
+    print(f"Log saved: {log_path}")
+    return 1 if error_count else 0
+
+
+def prompt_for_workflow() -> str:
+    while True:
+        response = input("Choose workflow: [C]onvert HEIC or [O]ptimize PNGs: ").strip().lower()
+        if response in ("c", "convert"):
+            return "convert"
+        if response in ("o", "optimize"):
+            return "optimize"
+        print("Please enter C or O.")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Convert HEIC files or optimize PNG files.")
+    subparsers = parser.add_subparsers(dest="workflow")
+    convert_parser = subparsers.add_parser("convert", help="Convert HEIC files to PNG without PNG optimization.")
+    convert_parser.add_argument("directory", nargs="?", help="Directory to scan recursively.")
+    optimize_parser = subparsers.add_parser("optimize", help="Losslessly optimize PNG files for minimum size.")
+    optimize_parser.add_argument("directory", nargs="?", help="Directory to scan recursively.")
+    optimize_parser.add_argument("--oxipng-path", help="Path to the OxiPNG executable.")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    workflow = args.workflow
+    if workflow is None:
+        try:
+            workflow = prompt_for_workflow()
+        except (EOFError, KeyboardInterrupt):
+            print("\nOperation cancelled.")
+            return 1
+        directory_path = None
+    else:
+        directory_path = args.directory
+
+    if workflow == "convert":
+        return run_conversion(directory_path)
+    return run_optimization(directory_path, args.oxipng_path if args.workflow else None)
 
 
 if __name__ == "__main__":
