@@ -1,7 +1,10 @@
 import csv
 import os
+import re
 import shutil
+import subprocess
 import sys
+import tempfile
 import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -25,6 +28,7 @@ CONVERTED_FOLDER_NAME = "Converted HEIC"
 PROGRESS_INTERVAL = 5
 CPU_COUNT = max(os.cpu_count() or 1, 1)
 MAX_WORKERS = CPU_COUNT
+MIN_OXIPNG_VERSION = (10, 0, 0)
 
 
 @dataclass
@@ -40,6 +44,59 @@ class ConversionResult:
     processing_time_ms: float = 0.0
     heic_modified: str = ""
     png_created: str = ""
+    original_size_bytes: int = 0
+    optimized_size_bytes: int = 0
+    bytes_saved: int = 0
+
+    @property
+    def savings_percent(self) -> float:
+        if self.original_size_bytes <= 0:
+            return 0.0
+        return (self.bytes_saved / self.original_size_bytes) * 100
+
+
+@dataclass
+class RunStatistics:
+    counts: Counter
+    heic_size_mb: float = 0.0
+    heic_processing_time_ms: float = 0.0
+    png_original_bytes: int = 0
+    png_final_bytes: int = 0
+    png_bytes_saved: int = 0
+
+
+def resolve_oxipng(requested_path: str | None = None) -> str:
+    candidate = requested_path or os.environ.get("OXIPNG_PATH") or "oxipng"
+    executable = shutil.which(candidate)
+    if executable is None and Path(candidate).is_file():
+        executable = str(Path(candidate).resolve())
+    if executable is None:
+        raise RuntimeError(
+            "OxiPNG 10 or newer is required. On Windows, install it with: "
+            "winget install Shssoichiro.Oxipng"
+        )
+
+    try:
+        completed = subprocess.run(
+            [executable, "--version"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as error:
+        raise RuntimeError(f"Could not run OxiPNG: {error}") from error
+
+    version_output = f"{completed.stdout}\n{completed.stderr}".strip()
+    version_match = re.search(r"oxipng\s+(\d+)\.(\d+)(?:\.(\d+))?", version_output, re.IGNORECASE)
+    if completed.returncode != 0 or not version_match:
+        raise RuntimeError(f"Could not determine the OxiPNG version: {version_output or 'no output'}")
+
+    version = tuple(int(part or 0) for part in version_match.groups())
+    if version < MIN_OXIPNG_VERSION:
+        found_version = ".".join(str(part) for part in version)
+        raise RuntimeError(f"OxiPNG 10 or newer is required; found {found_version}.")
+    return executable
 
 
 def get_settings_path() -> Path:
@@ -178,9 +235,13 @@ def convert_heic(
                 result.status = "converted_new"
 
             with Image.open(file_path) as image:
+                icc_profile = image.info.get("icc_profile")
                 if image.mode not in ("RGB", "L", "RGBA"):
                     image = image.convert("RGB")
-                image.save(png_path, "PNG", optimize=False, compress_level=1)
+                save_options = {"optimize": True, "compress_level": 9}
+                if icc_profile:
+                    save_options["icc_profile"] = icc_profile
+                image.save(png_path, "PNG", **save_options)
                 result.png_file_name = png_path.name
                 result.png_created = datetime.now().isoformat()
 
@@ -227,13 +288,121 @@ def scan_directory(directory_path: Path) -> tuple[int, list[tuple[str, Path, Pat
     return png_count, heic_files, ignored_results
 
 
-def summarize_results(results: list[ConversionResult]) -> tuple[Counter, float, float]:
+def scan_png_files(directory_path: Path) -> list[Path]:
+    png_files = []
+    for root_string, directories, files in os.walk(directory_path):
+        directories[:] = [name for name in directories if name != CONVERTED_FOLDER_NAME]
+        root_path = Path(root_string)
+        png_files.extend(root_path / file_name for file_name in files if Path(file_name).suffix.lower() == ".png")
+    return png_files
+
+
+def images_visually_equal(first_path: Path, second_path: Path) -> bool:
+    with Image.open(first_path) as first_image, Image.open(second_path) as second_image:
+        if first_image.size != second_image.size:
+            return False
+        first_rgba = first_image.convert("RGBA").tobytes()
+        second_rgba = second_image.convert("RGBA").tobytes()
+
+    if len(first_rgba) != len(second_rgba):
+        return False
+    for index in range(0, len(first_rgba), 4):
+        first_pixel = first_rgba[index : index + 4]
+        second_pixel = second_rgba[index : index + 4]
+        if first_pixel[3] != second_pixel[3]:
+            return False
+        if first_pixel[3] and first_pixel[:3] != second_pixel[:3]:
+            return False
+    return True
+
+
+def optimize_png(png_path: Path, oxipng_path: str) -> ConversionResult:
+    start_time = time.perf_counter()
+    result = ConversionResult(png_path.name, png_path.name, str(png_path), ".png", "")
+    temporary_path: Path | None = None
+
+    try:
+        original_stat = png_path.stat()
+        result.file_size_mb = original_stat.st_size / (1024 * 1024)
+        result.original_size_bytes = original_stat.st_size
+
+        temporary_file = tempfile.NamedTemporaryFile(
+            prefix=f".{png_path.stem}.", suffix=".oxipng.png", dir=png_path.parent, delete=False
+        )
+        temporary_path = Path(temporary_file.name)
+        temporary_file.close()
+        temporary_path.unlink()
+
+        completed = subprocess.run(
+            [
+                oxipng_path,
+                "-o",
+                "max",
+                "--zopfli",
+                "--strip",
+                "safe",
+                "--alpha",
+                "--quiet",
+                "--out",
+                str(temporary_path),
+                str(png_path),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if completed.returncode != 0:
+            message = completed.stderr.strip() or completed.stdout.strip() or "OxiPNG failed without an error message"
+            raise RuntimeError(message)
+        if not temporary_path.is_file():
+            result.status = "png_unchanged"
+            result.optimized_size_bytes = result.original_size_bytes
+            return result
+
+        candidate_size = temporary_path.stat().st_size
+        result.optimized_size_bytes = candidate_size
+        with Image.open(temporary_path) as candidate_image:
+            candidate_image.verify()
+        if not images_visually_equal(png_path, temporary_path):
+            raise RuntimeError("Optimized PNG did not preserve visible pixel data")
+
+        if candidate_size < result.original_size_bytes:
+            shutil.copystat(png_path, temporary_path)
+            os.replace(temporary_path, png_path)
+            temporary_path = None
+            result.status = "png_optimized"
+            result.bytes_saved = result.original_size_bytes - candidate_size
+        else:
+            result.status = "png_unchanged"
+            result.optimized_size_bytes = result.original_size_bytes
+    except Exception as error:
+        result.error_type = type(error).__name__
+        result.error_message = str(error)
+        result.status = f"error_png_{type(error).__name__.lower()}"
+        result.optimized_size_bytes = result.original_size_bytes
+    finally:
+        if temporary_path is not None:
+            try:
+                temporary_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        result.processing_time_ms = (time.perf_counter() - start_time) * 1000
+    return result
+
+
+def summarize_results(results: list[ConversionResult]) -> RunStatistics:
     statistics = Counter()
-    total_size = 0.0
-    total_time = 0.0
+    summary = RunStatistics(statistics)
 
     for result in results:
-        if result.status.startswith("converted_"):
+        if result.status == "png_optimized":
+            statistics["png_optimized"] += 1
+        elif result.status == "png_unchanged":
+            statistics["png_unchanged"] += 1
+        elif result.status.startswith("error_png_"):
+            statistics["png_errors"] += 1
+            statistics["errors"] += 1
+        elif result.status.startswith("converted_"):
             statistics["converted"] += 1
         elif result.status == "skipped_png_current":
             statistics["skipped"] += 1
@@ -243,17 +412,21 @@ def summarize_results(results: list[ConversionResult]) -> tuple[Counter, float, 
             statistics["ignored"] += 1
 
         if result.file_ext == ".heic":
-            total_size += result.file_size_mb
-            total_time += result.processing_time_ms
+            summary.heic_size_mb += result.file_size_mb
+            summary.heic_processing_time_ms += result.processing_time_ms
+        elif result.file_ext == ".png":
+            summary.png_original_bytes += result.original_size_bytes
+            summary.png_final_bytes += result.optimized_size_bytes or result.original_size_bytes
+            summary.png_bytes_saved += result.bytes_saved
 
-    return statistics, total_size, total_time
+    return summary
 
 
 def write_enhanced_log(
     results: list[ConversionResult],
     start_time: datetime,
     directory_path: Path,
-    statistics: tuple[Counter, float, float],
+    statistics: RunStatistics,
 ) -> Path:
     timestamp = start_time.strftime("%Y%m%d_%H%M%S")
     log_path = directory_path / f"{timestamp}_HEIC2PNG_Enhanced_Log.csv"
@@ -271,10 +444,13 @@ def write_enhanced_log(
         writer.writerow([])
 
         writer.writerow(["STATISTICS"])
-        for category, count in statistics[0].items():
+        for category, count in statistics.counts.items():
             writer.writerow([f"{category.replace('_', ' ').title()}: {count}"])
-        writer.writerow([f"Total Data Processed: {statistics[1]:.2f} MB"])
-        writer.writerow([f"Average Processing Speed: {(statistics[1] / duration_seconds):.2f} MB/s"])
+        writer.writerow([f"Total HEIC Data Processed: {statistics.heic_size_mb:.2f} MB"])
+        writer.writerow([f"Average HEIC Processing Speed: {(statistics.heic_size_mb / duration_seconds):.2f} MB/s"])
+        writer.writerow([f"PNG Original Size: {statistics.png_original_bytes / (1024 * 1024):.2f} MB"])
+        writer.writerow([f"PNG Final Size: {statistics.png_final_bytes / (1024 * 1024):.2f} MB"])
+        writer.writerow([f"PNG Space Saved: {statistics.png_bytes_saved / (1024 * 1024):.2f} MB"])
         writer.writerow([])
 
         writer.writerow(
@@ -290,6 +466,10 @@ def write_enhanced_log(
                 "Processing Time (ms)",
                 "HEIC Modified",
                 "PNG Created",
+                "Original Size (Bytes)",
+                "Optimized Size (Bytes)",
+                "Bytes Saved",
+                "Savings (%)",
             ]
         )
         for result in results:
@@ -306,16 +486,26 @@ def write_enhanced_log(
                     f"{result.processing_time_ms:.1f}",
                     result.heic_modified,
                     result.png_created,
+                    result.original_size_bytes,
+                    result.optimized_size_bytes,
+                    result.bytes_saved,
+                    f"{result.savings_percent:.2f}",
                 ]
             )
     return log_path
 
 
-def main(directory_path: Path | None = None) -> int:
+def main(directory_path: Path | None = None, oxipng_path: str | None = None) -> int:
     try:
         directory_path = directory_path or prompt_for_directory()
     except (EOFError, KeyboardInterrupt):
         print("\nConversion cancelled.")
+        return 1
+
+    try:
+        oxipng_path = resolve_oxipng(oxipng_path)
+    except RuntimeError as error:
+        print(f"Error: {error}")
         return 1
 
     start_time = datetime.now()
@@ -324,6 +514,7 @@ def main(directory_path: Path | None = None) -> int:
     print(f"Started: {start_time.strftime('%Y-%m-%d %H:%M:%S')}")
     print(f"Root directory: {directory_path}")
     print(f"Workers: {MAX_WORKERS}")
+    print(f"PNG optimizer: {oxipng_path}")
     print(f"Converted files destination: {converted_folder_path}")
 
     try:
@@ -375,6 +566,15 @@ def main(directory_path: Path | None = None) -> int:
     else:
         print("No HEIC files found.")
 
+    png_files = scan_png_files(directory_path)
+    print(f"\nStarting maximum lossless optimization of {len(png_files):,} PNG file(s)...")
+    for png_index, png_path in enumerate(png_files, start=1):
+        optimization_result = optimize_png(png_path, oxipng_path)
+        all_results.append(optimization_result)
+        if png_index % PROGRESS_INTERVAL == 0 or png_index == len(png_files):
+            saved_mb = sum(result.bytes_saved for result in all_results) / (1024 * 1024)
+            print(f"PNG progress: {png_index:,}/{len(png_files):,} | Space saved: {saved_mb:.2f} MB")
+
     statistics = summarize_results(all_results)
     try:
         log_path = write_enhanced_log(all_results, start_time, directory_path, statistics)
@@ -384,7 +584,7 @@ def main(directory_path: Path | None = None) -> int:
 
     duration = datetime.now() - start_time
     duration_seconds = max(duration.total_seconds(), 0.001)
-    error_count = statistics[0].get("errors", 0)
+    error_count = statistics.counts.get("errors", 0)
     completion_message = "CONVERSION COMPLETED WITH ERRORS" if error_count else "CONVERSION COMPLETED SUCCESSFULLY"
 
     print(f"\n{'=' * 70}")
@@ -392,16 +592,24 @@ def main(directory_path: Path | None = None) -> int:
     print(f"{'=' * 70}")
     print(f"Total duration: {duration}")
     print(f"Files processed: {total_heic_files:,}")
-    print(f"Data processed: {statistics[1]:.2f} MB")
-    print(f"Average speed: {statistics[1] / duration_seconds:.2f} MB/s")
+    print(f"HEIC data processed: {statistics.heic_size_mb:.2f} MB")
+    print(f"Average HEIC speed: {statistics.heic_size_mb / duration_seconds:.2f} MB/s")
+    print(f"PNGs examined: {len(png_files):,}")
+    print(f"PNG original size: {statistics.png_original_bytes / (1024 * 1024):.2f} MB")
+    print(f"PNG final size: {statistics.png_final_bytes / (1024 * 1024):.2f} MB")
+    print(f"PNG space saved: {statistics.png_bytes_saved / (1024 * 1024):.2f} MB")
+    png_savings_percent = (
+        (statistics.png_bytes_saved / statistics.png_original_bytes) * 100 if statistics.png_original_bytes else 0
+    )
+    print(f"PNG savings: {png_savings_percent:.2f}%")
     print(f"Log saved: {log_path}")
     print(f"HEIC files moved to: {converted_folder_path}")
     print("\nDetailed Statistics:")
-    for category, count in statistics[0].items():
+    for category, count in statistics.counts.items():
         print(f"  {category.replace('_', ' ').title()}: {count:,}")
 
     if total_heic_files:
-        average_time = statistics[2] / total_heic_files
+        average_time = statistics.heic_processing_time_ms / total_heic_files
         print("\nPerformance Metrics:")
         print(f"  Average task time per file: {average_time:.1f}ms")
         print(f"  Files per second: {total_heic_files / duration_seconds:.1f}")
