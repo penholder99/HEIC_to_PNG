@@ -3,6 +3,8 @@ import os
 import shutil
 import subprocess
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -130,9 +132,42 @@ class ConverterTests(unittest.TestCase):
         command = run.call_args.args[0]
         self.assertIsInstance(command, list)
         self.assertEqual(command[-1], str(png_path))
-        self.assertIn("--zopfli", command)
+        self.assertEqual(command[1:3], ["-o", "2"])
+        self.assertNotIn("--zopfli", command)
         self.assertIn("--alpha", command)
-        self.assertNotIn("timeout", run.call_args.kwargs)
+        self.assertEqual(run.call_args.kwargs["timeout"], converter.DEFAULT_FILE_TIMEOUT)
+
+    def test_profiles_build_expected_commands(self):
+        png_path = self.root / "photo.png"
+        self.create_png(png_path)
+
+        for profile, expected in {
+            "fast": ["-o", "1"],
+            "balanced": ["-o", "2"],
+            "thorough": ["-o", "4"],
+            "maximum": ["-o", "max", "--zopfli", "--fast"],
+        }.items():
+            with self.subTest(profile=profile), self.mock_optimizer(None) as run:
+                converter.optimize_png(png_path, "oxipng", profile, oxipng_threads=2, file_timeout=17)
+                command = run.call_args.args[0]
+                self.assertEqual(command[1 : 1 + len(expected)], expected)
+                self.assertEqual(command[command.index("--threads") + 1], "2")
+                self.assertEqual(run.call_args.kwargs["timeout"], 17)
+
+    def test_optimizer_timeout_preserves_original_and_cleans_temp(self):
+        png_path = self.root / "photo.png"
+        self.create_png(png_path)
+        original_bytes = png_path.read_bytes()
+        with mock.patch.object(
+            converter.subprocess,
+            "run",
+            side_effect=subprocess.TimeoutExpired(["oxipng"], 1),
+        ):
+            result = converter.optimize_png(png_path, "oxipng", file_timeout=1)
+
+        self.assertEqual(result.status, "error_png_timeoutexpired")
+        self.assertEqual(png_path.read_bytes(), original_bytes)
+        self.assertEqual(list(self.root.glob(".*.oxipng.png")), [])
 
     def test_equal_or_larger_candidate_preserves_original(self):
         png_path = self.root / "photo.png"
@@ -187,6 +222,102 @@ class ConverterTests(unittest.TestCase):
 
         self.assertEqual(result.status, "error_png_runtimeerror")
         self.assertEqual(png_path.read_bytes(), original_bytes)
+
+    def test_visual_comparison_ignores_only_invisible_rgb(self):
+        first_path = self.root / "first.png"
+        second_path = self.root / "second.png"
+        first = Image.new("RGBA", (2, 1))
+        first.putdata([(255, 0, 0, 0), (20, 40, 60, 255)])
+        second = Image.new("RGBA", (2, 1))
+        second.putdata([(0, 255, 0, 0), (20, 40, 60, 255)])
+        first.save(first_path)
+        second.save(second_path)
+        self.assertTrue(converter.images_visually_equal(first_path, second_path))
+
+        second.putdata([(0, 255, 0, 0), (21, 40, 60, 255)])
+        second.save(second_path)
+        self.assertFalse(converter.images_visually_equal(first_path, second_path))
+
+        second.putdata([(0, 255, 0, 1), (20, 40, 60, 255)])
+        second.save(second_path)
+        self.assertFalse(converter.images_visually_equal(first_path, second_path))
+
+    def test_optimization_cache_round_trip_and_invalidation(self):
+        png_path = self.root / "photo.png"
+        cache_path = self.root / "cache" / "optimization.json"
+        self.create_png(png_path)
+        version = (10, 1, 1)
+        entries = {
+            converter.optimization_cache_key(png_path): converter.optimization_signature(
+                png_path, "balanced", version
+            )
+        }
+
+        converter.save_optimization_cache(cache_path, entries)
+        loaded = converter.load_optimization_cache(cache_path)
+        cached = converter.cached_optimization_result(png_path, "balanced", version, loaded)
+        self.assertEqual(cached.status, "png_skipped_cached")
+        self.assertIsNone(converter.cached_optimization_result(png_path, "thorough", version, loaded))
+        self.assertIsNone(converter.cached_optimization_result(png_path, "balanced", (10, 1, 2), loaded))
+
+        png_path.write_bytes(png_path.read_bytes() + b"changed")
+        self.assertIsNone(converter.cached_optimization_result(png_path, "balanced", version, loaded))
+        cache_path.write_text("not json", encoding="utf-8")
+        self.assertEqual(converter.load_optimization_cache(cache_path), {})
+
+    def test_optimization_runs_concurrently_then_skips_cached_files(self):
+        png_paths = [self.root / f"photo-{index}.png" for index in range(4)]
+        for png_path in png_paths:
+            self.create_png(png_path)
+        cache_path = self.root / "state" / "optimization.json"
+        lock = threading.Lock()
+        active = 0
+        max_active = 0
+
+        def optimize(png_path, _executable, profile, oxipng_threads, file_timeout):
+            nonlocal active, max_active
+            effective_workers = min(2, converter.CPU_COUNT)
+            expected_threads = max(1, converter.CPU_COUNT // effective_workers)
+            self.assertEqual((profile, oxipng_threads, file_timeout), ("balanced", expected_threads, 30))
+            with lock:
+                active += 1
+                max_active = max(max_active, active)
+            time.sleep(0.03)
+            with lock:
+                active -= 1
+            size = png_path.stat().st_size
+            return converter.ConversionResult(
+                png_path.name,
+                png_path.name,
+                str(png_path),
+                ".png",
+                "png_unchanged",
+                original_size_bytes=size,
+                optimized_size_bytes=size,
+            )
+
+        patches = (
+            mock.patch.object(converter, "resolve_oxipng", return_value="oxipng"),
+            mock.patch.object(converter, "get_oxipng_version", return_value=(10, 1, 1)),
+            mock.patch.object(converter, "get_optimization_cache_path", return_value=cache_path),
+            mock.patch.object(converter, "optimize_png", side_effect=optimize),
+        )
+        with patches[0], patches[1], patches[2], patches[3] as run, mock.patch("sys.stdout", new=io.StringIO()):
+            self.assertEqual(converter.run_optimization(self.root, workers=2, file_timeout=30), 0)
+            self.assertEqual(run.call_count, 4)
+        self.assertEqual(max_active, min(2, converter.CPU_COUNT))
+
+        with patches[0], patches[1], patches[2], mock.patch.object(converter, "optimize_png") as run, mock.patch(
+            "sys.stdout", new=io.StringIO()
+        ):
+            self.assertEqual(converter.run_optimization(self.root, workers=2, file_timeout=30), 0)
+            run.assert_not_called()
+
+        with patches[0], patches[1], patches[2], mock.patch.object(
+            converter, "optimize_png", side_effect=optimize
+        ) as run, mock.patch("sys.stdout", new=io.StringIO()):
+            self.assertEqual(converter.run_optimization(self.root, workers=2, file_timeout=30, force=True), 0)
+            self.assertEqual(run.call_count, 4)
 
     def test_resolve_oxipng_rejects_missing_and_old_versions(self):
         with mock.patch.object(converter.shutil, "which", return_value=None):
@@ -283,7 +414,29 @@ class ConverterTests(unittest.TestCase):
                 converter.main(["optimize", str(self.root), "--oxipng-path", "C:\\Tools\\oxipng.exe"]),
                 0,
             )
-        run_optimization.assert_called_once_with(str(self.root), "C:\\Tools\\oxipng.exe")
+        run_optimization.assert_called_once_with(
+            str(self.root), "C:\\Tools\\oxipng.exe", "balanced", None, 300, False
+        )
+
+    def test_cli_passes_optimizer_controls(self):
+        with mock.patch.object(converter, "run_optimization", return_value=0) as run_optimization:
+            self.assertEqual(
+                converter.main(
+                    [
+                        "optimize",
+                        str(self.root),
+                        "--optimization-profile",
+                        "thorough",
+                        "--workers",
+                        "2",
+                        "--file-timeout",
+                        "45",
+                        "--force",
+                    ]
+                ),
+                0,
+            )
+        run_optimization.assert_called_once_with(str(self.root), None, "thorough", 2, 45, True)
 
     def test_cli_without_mode_prompts_for_workflow_and_directory(self):
         with mock.patch.object(converter, "prompt_for_workflow", return_value="convert"), mock.patch.object(
@@ -331,6 +484,22 @@ class ConverterTests(unittest.TestCase):
         log_text = log_path.read_text(encoding="utf-8")
         self.assertIn("Original Size (Bytes)", log_text)
         self.assertIn("Savings (%)", log_text)
+
+    def test_summary_counts_cached_pngs_without_claiming_new_savings(self):
+        result = converter.ConversionResult(
+            "photo.png",
+            "photo.png",
+            str(self.root / "photo.png"),
+            ".png",
+            "png_skipped_cached",
+            original_size_bytes=1000,
+            optimized_size_bytes=1000,
+        )
+        statistics = converter.summarize_results([result])
+        self.assertEqual(statistics.counts["png_skipped_cached"], 1)
+        self.assertEqual(statistics.png_original_bytes, 1000)
+        self.assertEqual(statistics.png_final_bytes, 1000)
+        self.assertEqual(statistics.png_bytes_saved, 0)
 
 
 OXIPNG_TEST_PATH = os.environ.get("OXIPNG_PATH") or shutil.which("oxipng")

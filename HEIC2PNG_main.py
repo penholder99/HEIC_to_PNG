@@ -1,5 +1,6 @@
 import argparse
 import csv
+import json
 import os
 import re
 import shutil
@@ -10,10 +11,10 @@ import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
-from PIL import Image
+from PIL import Image, ImageChops
 
 
 try:
@@ -30,6 +31,16 @@ MAX_PROGRESS_LINES = 5
 CPU_COUNT = max(os.cpu_count() or 1, 1)
 MAX_WORKERS = CPU_COUNT
 MIN_OXIPNG_VERSION = (10, 0, 0)
+DEFAULT_OPTIMIZATION_PROFILE = "balanced"
+DEFAULT_OPTIMIZATION_WORKERS = min(4, CPU_COUNT)
+DEFAULT_FILE_TIMEOUT = 300
+OPTIMIZATION_CACHE_VERSION = 1
+OPTIMIZATION_PROFILES = {
+    "fast": ("-o", "1"),
+    "balanced": ("-o", "2"),
+    "thorough": ("-o", "4"),
+    "maximum": ("-o", "max", "--zopfli", "--fast"),
+}
 
 
 @dataclass
@@ -227,6 +238,79 @@ def get_settings_path() -> Path:
     return Path.home() / ".heic2png" / "last_path.txt"
 
 
+def get_optimization_cache_path() -> Path:
+    return get_settings_path().with_name("optimization_cache_v1.json")
+
+
+def load_optimization_cache(cache_path: Path) -> dict[str, dict]:
+    try:
+        payload = json.loads(cache_path.read_text(encoding="utf-8"))
+        if payload.get("version") != OPTIMIZATION_CACHE_VERSION or not isinstance(payload.get("entries"), dict):
+            return {}
+        return payload["entries"]
+    except (OSError, ValueError, TypeError, AttributeError):
+        return {}
+
+
+def save_optimization_cache(cache_path: Path, entries: dict[str, dict]) -> None:
+    cache_path.parent.mkdir(parents=True, exist_ok=True)
+    temporary_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            newline="",
+            prefix=f".{cache_path.stem}.",
+            suffix=".tmp",
+            dir=cache_path.parent,
+            delete=False,
+        ) as temporary_file:
+            temporary_path = Path(temporary_file.name)
+            json.dump({"version": OPTIMIZATION_CACHE_VERSION, "entries": entries}, temporary_file, indent=2)
+            temporary_file.write("\n")
+        os.replace(temporary_path, cache_path)
+        temporary_path = None
+    finally:
+        if temporary_path is not None:
+            temporary_path.unlink(missing_ok=True)
+
+
+def optimization_cache_key(png_path: Path) -> str:
+    return os.path.normcase(str(png_path.resolve()))
+
+
+def optimization_signature(png_path: Path, profile: str, oxipng_version: tuple[int, int, int]) -> dict:
+    file_stat = png_path.stat()
+    return {
+        "size": file_stat.st_size,
+        "mtime_ns": file_stat.st_mtime_ns,
+        "profile": profile,
+        "oxipng_version": ".".join(str(part) for part in oxipng_version),
+    }
+
+
+def cached_optimization_result(
+    png_path: Path, profile: str, oxipng_version: tuple[int, int, int], cache_entries: dict[str, dict]
+) -> ConversionResult | None:
+    try:
+        signature = optimization_signature(png_path, profile, oxipng_version)
+    except OSError:
+        return None
+    if cache_entries.get(optimization_cache_key(png_path)) != signature:
+        return None
+    size = signature["size"]
+    return ConversionResult(
+        png_path.name,
+        png_path.name,
+        str(png_path),
+        ".png",
+        "png_skipped_cached",
+        file_size_mb=size / (1024 * 1024),
+        original_size_bytes=size,
+        optimized_size_bytes=size,
+    )
+
+
 def normalize_directory(raw_path: str) -> Path:
     cleaned_path = raw_path.strip().strip('"').strip("'")
     expanded_path = os.path.expandvars(cleaned_path)
@@ -422,22 +506,30 @@ def images_visually_equal(first_path: Path, second_path: Path) -> bool:
     with Image.open(first_path) as first_image, Image.open(second_path) as second_image:
         if first_image.size != second_image.size:
             return False
-        first_rgba = first_image.convert("RGBA").tobytes()
-        second_rgba = second_image.convert("RGBA").tobytes()
-
-    if len(first_rgba) != len(second_rgba):
-        return False
-    for index in range(0, len(first_rgba), 4):
-        first_pixel = first_rgba[index : index + 4]
-        second_pixel = second_rgba[index : index + 4]
-        if first_pixel[3] != second_pixel[3]:
+        first_rgba = first_image.convert("RGBA")
+        second_rgba = second_image.convert("RGBA")
+        first_alpha = first_rgba.getchannel("A")
+        second_alpha = second_rgba.getchannel("A")
+        if ImageChops.difference(first_alpha, second_alpha).getbbox() is not None:
             return False
-        if first_pixel[3] and first_pixel[:3] != second_pixel[:3]:
-            return False
-    return True
+
+        visible_mask = first_alpha.point(lambda alpha: 255 if alpha else 0)
+        rgb_difference = ImageChops.difference(first_rgba.convert("RGB"), second_rgba.convert("RGB"))
+        visible_difference = Image.composite(
+            rgb_difference,
+            Image.new("RGB", first_image.size, 0),
+            visible_mask,
+        )
+        return visible_difference.getbbox() is None
 
 
-def optimize_png(png_path: Path, oxipng_path: str) -> ConversionResult:
+def optimize_png(
+    png_path: Path,
+    oxipng_path: str,
+    profile: str = DEFAULT_OPTIMIZATION_PROFILE,
+    oxipng_threads: int = 1,
+    file_timeout: int = DEFAULT_FILE_TIMEOUT,
+) -> ConversionResult:
     start_time = time.perf_counter()
     result = ConversionResult(png_path.name, png_path.name, str(png_path), ".png", "")
     temporary_path: Path | None = None
@@ -457,9 +549,9 @@ def optimize_png(png_path: Path, oxipng_path: str) -> ConversionResult:
         completed = subprocess.run(
             [
                 oxipng_path,
-                "-o",
-                "max",
-                "--zopfli",
+                *OPTIMIZATION_PROFILES[profile],
+                "--threads",
+                str(max(oxipng_threads, 1)),
                 "--strip",
                 "safe",
                 "--alpha",
@@ -470,6 +562,7 @@ def optimize_png(png_path: Path, oxipng_path: str) -> ConversionResult:
             ],
             capture_output=True,
             text=True,
+            timeout=file_timeout or None,
             check=False,
         )
         if completed.returncode != 0:
@@ -520,6 +613,8 @@ def summarize_results(results: list[ConversionResult]) -> RunStatistics:
             statistics["png_optimized"] += 1
         elif result.status == "png_unchanged":
             statistics["png_unchanged"] += 1
+        elif result.status == "png_skipped_cached":
+            statistics["png_skipped_cached"] += 1
         elif result.status.startswith("error_png_"):
             statistics["png_errors"] += 1
             statistics["errors"] += 1
@@ -549,6 +644,8 @@ def write_enhanced_log(
     directory_path: Path,
     statistics: RunStatistics,
     workflow: str = "conversion",
+    workers: int = MAX_WORKERS,
+    run_metadata: dict[str, str | int] | None = None,
 ) -> Path:
     timestamp = start_time.strftime("%Y%m%d_%H%M%S")
     log_path = directory_path / f"{timestamp}_HEIC2PNG_{workflow.title()}_Log.csv"
@@ -562,7 +659,9 @@ def write_enhanced_log(
         writer.writerow([f"HEIC2PNG {workflow.title()} Log - Generated: {end_time.isoformat()}"])
         writer.writerow([f"Total Processing Time: {duration}"])
         writer.writerow([f"System: {CPU_COUNT} CPUs"])
-        writer.writerow([f"Workers: {MAX_WORKERS}"])
+        writer.writerow([f"Workers: {workers}"])
+        for label, value in (run_metadata or {}).items():
+            writer.writerow([f"{label}: {value}"])
         writer.writerow([])
 
         writer.writerow(["STATISTICS"])
@@ -728,7 +827,24 @@ def run_conversion(directory_path: Path | str | None = None) -> int:
     return 1 if error_count else 0
 
 
-def run_optimization(directory_path: Path | str | None = None, oxipng_path: str | None = None) -> int:
+def run_optimization(
+    directory_path: Path | str | None = None,
+    oxipng_path: str | None = None,
+    profile: str = DEFAULT_OPTIMIZATION_PROFILE,
+    workers: int | None = None,
+    file_timeout: int = DEFAULT_FILE_TIMEOUT,
+    force: bool = False,
+) -> int:
+    if profile not in OPTIMIZATION_PROFILES:
+        print(f"Error: Unknown optimization profile: {profile}")
+        return 1
+    if workers is not None and workers < 1:
+        print("Error: Workers must be at least 1.")
+        return 1
+    if file_timeout < 0:
+        print("Error: File timeout cannot be negative.")
+        return 1
+
     try:
         directory_path = resolve_directory(directory_path)
     except (EOFError, KeyboardInterrupt, ValueError) as error:
@@ -739,6 +855,7 @@ def run_optimization(directory_path: Path | str | None = None, oxipng_path: str 
 
     try:
         oxipng_path = resolve_oxipng(oxipng_path)
+        oxipng_version = get_oxipng_version(oxipng_path)
     except RuntimeError as error:
         print(f"Error: {error}")
         return 1
@@ -748,6 +865,13 @@ def run_optimization(directory_path: Path | str | None = None, oxipng_path: str 
     print(f"Started: {start_time.strftime('%Y-%m-%d %H:%M:%S')}")
     print(f"Root directory: {directory_path}")
     print(f"PNG optimizer: {oxipng_path}")
+    effective_workers = min(workers or DEFAULT_OPTIMIZATION_WORKERS, CPU_COUNT)
+    oxipng_threads = max(1, CPU_COUNT // effective_workers)
+    print(f"Optimization profile: {profile}")
+    print(f"Workers: {effective_workers} ({oxipng_threads} OxiPNG thread(s) each)")
+    print(f"Per-file timeout: {file_timeout or 'disabled'}{' seconds' if file_timeout else ''}")
+    if profile == "maximum":
+        print("Warning: Maximum mode uses Zopfli and may still take an extreme amount of time.")
 
     try:
         png_files = scan_png_files(directory_path)
@@ -755,22 +879,118 @@ def run_optimization(directory_path: Path | str | None = None, oxipng_path: str 
         print(f"Error scanning the source directory: {error}")
         return 1
 
-    print(f"\nStarting maximum lossless optimization of {len(png_files):,} PNG file(s)...")
+    cache_path = get_optimization_cache_path()
+    cache_entries = load_optimization_cache(cache_path)
+    all_results = []
+    pending_pngs = []
+    if force:
+        pending_pngs = png_files
+    else:
+        for png_path in png_files:
+            cached_result = cached_optimization_result(png_path, profile, oxipng_version, cache_entries)
+            if cached_result is None:
+                pending_pngs.append(png_path)
+            else:
+                all_results.append(cached_result)
+
+    cached_count = len(all_results)
+    print(
+        f"\nStarting {profile} lossless optimization of {len(pending_pngs):,} PNG file(s)"
+        f" ({cached_count:,} unchanged file(s) skipped)..."
+    )
     _, optimization_line_budget = allocate_progress_line_budgets(False, bool(png_files))
     progress_reporter = ProgressReporter()
     progress_reporter.start_phase("Optimizing PNGs", len(png_files), optimization_line_budget)
-    all_results = []
     png_bytes_saved = 0
-    for png_index, png_path in enumerate(png_files, start=1):
-        optimization_result = optimize_png(png_path, oxipng_path)
-        all_results.append(optimization_result)
-        png_bytes_saved += optimization_result.bytes_saved
-        progress_reporter.update(png_index, f"Space saved: {png_bytes_saved / (1024 * 1024):.2f} MB")
+    completed_count = cached_count
+    optimization_started = time.perf_counter()
+    if cached_count:
+        progress_reporter.update(cached_count, f"Cached: {cached_count:,} | Space saved: 0.00 MB")
+
+    cache_updates = 0
+    executor = ThreadPoolExecutor(max_workers=effective_workers)
+    futures = {
+        executor.submit(optimize_png, png_path, oxipng_path, profile, oxipng_threads, file_timeout): png_path
+        for png_path in pending_pngs
+    }
+    try:
+        for future in as_completed(futures):
+            png_path = futures[future]
+            try:
+                optimization_result = future.result()
+            except Exception as error:
+                optimization_result = ConversionResult(
+                    png_path.name,
+                    png_path.name,
+                    str(png_path),
+                    ".png",
+                    f"error_png_{type(error).__name__.lower()}",
+                    type(error).__name__,
+                    str(error),
+                )
+            all_results.append(optimization_result)
+            png_bytes_saved += optimization_result.bytes_saved
+            completed_count += 1
+
+            cache_key = optimization_cache_key(png_path)
+            if optimization_result.status in ("png_optimized", "png_unchanged"):
+                try:
+                    cache_entries[cache_key] = optimization_signature(png_path, profile, oxipng_version)
+                except OSError:
+                    cache_entries.pop(cache_key, None)
+            else:
+                cache_entries.pop(cache_key, None)
+            cache_updates += 1
+            if cache_updates >= 10:
+                try:
+                    save_optimization_cache(cache_path, cache_entries)
+                except OSError as error:
+                    print(f"\nWarning: Could not update optimization cache: {error}")
+                cache_updates = 0
+
+            elapsed = max(time.perf_counter() - optimization_started, 0.001)
+            rate = max(completed_count - cached_count, 0) / elapsed
+            remaining = len(png_files) - completed_count
+            eta_seconds = int(remaining / rate) if rate else 0
+            eta = str(timedelta(seconds=eta_seconds)) if rate else "calculating"
+            progress_reporter.update(
+                completed_count,
+                f"Rate: {rate * 60:.1f}/min | ETA: {eta} | Space saved: {png_bytes_saved / (1024 * 1024):.2f} MB",
+            )
+    except KeyboardInterrupt:
+        for future in futures:
+            future.cancel()
+        print("\nOptimization cancelled; waiting for active files to stop safely...")
+        return_code = 1
+    else:
+        return_code = None
+    finally:
+        executor.shutdown(wait=True, cancel_futures=True)
+        try:
+            save_optimization_cache(cache_path, cache_entries)
+        except OSError as error:
+            print(f"\nWarning: Could not update optimization cache: {error}")
     progress_reporter.finish_phase()
+
+    if return_code is not None:
+        return return_code
 
     statistics = summarize_results(all_results)
     try:
-        log_path = write_enhanced_log(all_results, start_time, directory_path, statistics, "optimization")
+        log_path = write_enhanced_log(
+            all_results,
+            start_time,
+            directory_path,
+            statistics,
+            "optimization",
+            effective_workers,
+            {
+                "Optimization Profile": profile,
+                "OxiPNG Threads Per Worker": oxipng_threads,
+                "Per-File Timeout Seconds": file_timeout or "disabled",
+                "Cache Bypassed": force,
+            },
+        )
     except OSError as error:
         print(f"Error writing optimization log: {error}")
         return 1
@@ -781,6 +1001,7 @@ def run_optimization(directory_path: Path | str | None = None, oxipng_path: str 
     print(f"\n{'=' * 70}\n{completion_message}\n{'=' * 70}")
     print(f"Total duration: {duration}")
     print(f"PNGs examined: {len(png_files):,}")
+    print(f"PNGs skipped from cache: {cached_count:,}")
     print(f"PNG original size: {statistics.png_original_bytes / (1024 * 1024):.2f} MB")
     print(f"PNG final size: {statistics.png_final_bytes / (1024 * 1024):.2f} MB")
     print(f"PNG space saved: {statistics.png_bytes_saved / (1024 * 1024):.2f} MB")
@@ -808,6 +1029,20 @@ def build_parser() -> argparse.ArgumentParser:
     optimize_parser = subparsers.add_parser("optimize", help="Losslessly optimize PNG files for minimum size.")
     optimize_parser.add_argument("directory", nargs="?", help="Directory to scan recursively.")
     optimize_parser.add_argument("--oxipng-path", help="Path to the OxiPNG executable.")
+    optimize_parser.add_argument(
+        "--optimization-profile",
+        choices=tuple(OPTIMIZATION_PROFILES),
+        default=DEFAULT_OPTIMIZATION_PROFILE,
+        help="Compression effort (default: balanced).",
+    )
+    optimize_parser.add_argument("--workers", type=int, help="Concurrent PNG jobs (default: up to 4).")
+    optimize_parser.add_argument(
+        "--file-timeout",
+        type=int,
+        default=DEFAULT_FILE_TIMEOUT,
+        help="Hard per-file timeout in seconds; use 0 to disable (default: 300).",
+    )
+    optimize_parser.add_argument("--force", action="store_true", help="Reprocess files already present in the cache.")
     return parser
 
 
@@ -826,7 +1061,16 @@ def main(argv: list[str] | None = None) -> int:
 
     if workflow == "convert":
         return run_conversion(directory_path)
-    return run_optimization(directory_path, args.oxipng_path if args.workflow else None)
+    if args.workflow:
+        return run_optimization(
+            directory_path,
+            args.oxipng_path,
+            args.optimization_profile,
+            args.workers,
+            args.file_timeout,
+            args.force,
+        )
+    return run_optimization(directory_path)
 
 
 if __name__ == "__main__":
