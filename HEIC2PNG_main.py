@@ -143,17 +143,7 @@ def allocate_progress_line_budgets(has_conversion: bool, has_optimization: bool)
     return 0, 0
 
 
-def resolve_oxipng(requested_path: str | None = None) -> str:
-    candidate = requested_path or os.environ.get("OXIPNG_PATH") or "oxipng"
-    executable = shutil.which(candidate)
-    if executable is None and Path(candidate).is_file():
-        executable = str(Path(candidate).resolve())
-    if executable is None:
-        raise RuntimeError(
-            "OxiPNG 10 or newer is required. On Windows, install it with: "
-            "winget install Shssoichiro.Oxipng"
-        )
-
+def get_oxipng_version(executable: str) -> tuple[int, int, int]:
     try:
         completed = subprocess.run(
             [executable, "--version"],
@@ -169,12 +159,65 @@ def resolve_oxipng(requested_path: str | None = None) -> str:
     version_match = re.search(r"oxipng\s+(\d+)\.(\d+)(?:\.(\d+))?", version_output, re.IGNORECASE)
     if completed.returncode != 0 or not version_match:
         raise RuntimeError(f"Could not determine the OxiPNG version: {version_output or 'no output'}")
+    return tuple(int(part or 0) for part in version_match.groups())
 
-    version = tuple(int(part or 0) for part in version_match.groups())
-    if version < MIN_OXIPNG_VERSION:
-        found_version = ".".join(str(part) for part in version)
-        raise RuntimeError(f"OxiPNG 10 or newer is required; found {found_version}.")
-    return executable
+
+def find_winget_oxipng() -> list[str]:
+    if os.name != "nt":
+        return []
+
+    local_app_data = os.environ.get("LOCALAPPDATA")
+    if not local_app_data:
+        return []
+
+    packages_directory = Path(local_app_data) / "Microsoft" / "WinGet" / "Packages"
+    return sorted(
+        str(path.resolve())
+        for path in packages_directory.glob("Shssoichiro.Oxipng_*/**/oxipng.exe")
+        if path.is_file()
+    )
+
+
+def resolve_oxipng(requested_path: str | None = None) -> str:
+    requested_path = requested_path or os.environ.get("OXIPNG_PATH")
+    candidate = requested_path or "oxipng"
+    executable = shutil.which(candidate)
+    if executable is None and Path(candidate).is_file():
+        executable = str(Path(candidate).resolve())
+    if executable is not None:
+        version = get_oxipng_version(executable)
+        if version < MIN_OXIPNG_VERSION:
+            found_version = ".".join(str(part) for part in version)
+            raise RuntimeError(f"OxiPNG 10 or newer is required; found {found_version}.")
+        return executable
+
+    if requested_path is None:
+        compatible_candidates: list[tuple[tuple[int, int, int], str]] = []
+        outdated_versions: list[tuple[int, int, int]] = []
+        discovery_error = None
+        for winget_executable in find_winget_oxipng():
+            try:
+                version = get_oxipng_version(winget_executable)
+            except RuntimeError as error:
+                discovery_error = error
+                continue
+            if version >= MIN_OXIPNG_VERSION:
+                compatible_candidates.append((version, winget_executable))
+            else:
+                outdated_versions.append(version)
+
+        if compatible_candidates:
+            return max(compatible_candidates)[1]
+        if outdated_versions:
+            found_version = ".".join(str(part) for part in max(outdated_versions))
+            raise RuntimeError(f"OxiPNG 10 or newer is required; found {found_version}.")
+        if discovery_error is not None:
+            raise discovery_error
+
+    raise RuntimeError(
+        "OxiPNG 10 or newer is required. On Windows, install it with: "
+        "winget install Shssoichiro.Oxipng"
+    )
 
 
 def get_settings_path() -> Path:

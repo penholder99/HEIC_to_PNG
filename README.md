@@ -14,7 +14,7 @@ Only the PNG optimization workflow needs OxiPNG. Install version 10 or newer on 
 winget install Shssoichiro.Oxipng
 ```
 
-Open a new terminal after installation, then confirm it is available with `oxipng --version`. If it is installed outside `PATH`, set `OXIPNG_PATH` or pass `--oxipng-path "C:\path\to\oxipng.exe"` to the optimization command.
+The optimizer automatically discovers the standard per-user Winget installation when `oxipng.exe` is not on `PATH`. You can still set `OXIPNG_PATH` or pass `--oxipng-path "C:\path\to\oxipng.exe"` to use a specific executable.
 
 ## Run
 

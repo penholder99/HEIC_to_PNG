@@ -200,6 +200,57 @@ class ConverterTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "10 or newer"):
                 converter.resolve_oxipng()
 
+    def test_resolve_oxipng_discovers_compatible_winget_installation(self):
+        executable = (
+            self.root
+            / "Microsoft"
+            / "WinGet"
+            / "Packages"
+            / "Shssoichiro.Oxipng_Microsoft.Winget.Source_test"
+            / "oxipng-10.1.1-x86_64-pc-windows-msvc"
+            / "oxipng.exe"
+        )
+        executable.parent.mkdir(parents=True)
+        executable.touch()
+        completed = subprocess.CompletedProcess([], 0, "oxipng 10.1.1", "")
+
+        with mock.patch.dict(converter.os.environ, {"LOCALAPPDATA": str(self.root)}, clear=False), mock.patch.object(
+            converter.shutil, "which", return_value=None
+        ), mock.patch.object(converter.subprocess, "run", return_value=completed):
+            self.assertEqual(converter.resolve_oxipng(), str(executable.resolve()))
+
+    def test_resolve_oxipng_rejects_outdated_winget_installation(self):
+        executable = (
+            self.root
+            / "Microsoft"
+            / "WinGet"
+            / "Packages"
+            / "Shssoichiro.Oxipng_Microsoft.Winget.Source_test"
+            / "oxipng-9.1.5-x86_64-pc-windows-msvc"
+            / "oxipng.exe"
+        )
+        executable.parent.mkdir(parents=True)
+        executable.touch()
+        completed = subprocess.CompletedProcess([], 0, "oxipng 9.1.5", "")
+
+        with mock.patch.dict(converter.os.environ, {"LOCALAPPDATA": str(self.root)}, clear=False), mock.patch.object(
+            converter.shutil, "which", return_value=None
+        ), mock.patch.object(converter.subprocess, "run", return_value=completed), self.assertRaisesRegex(
+            RuntimeError, "found 9.1.5"
+        ):
+            converter.resolve_oxipng()
+
+    def test_resolve_oxipng_honors_oxipng_path_before_winget_discovery(self):
+        completed = subprocess.CompletedProcess([], 0, "oxipng 10.1.1", "")
+        with mock.patch.dict(converter.os.environ, {"OXIPNG_PATH": "configured-oxipng"}, clear=False), mock.patch.object(
+            converter.shutil, "which", return_value="C:\\Tools\\oxipng.exe"
+        ), mock.patch.object(converter.subprocess, "run", return_value=completed) as run:
+            self.assertEqual(converter.resolve_oxipng(), "C:\\Tools\\oxipng.exe")
+
+        run.assert_called_once_with(
+            ["C:\\Tools\\oxipng.exe", "--version"], capture_output=True, text=True, timeout=10, check=False
+        )
+
     def test_conversion_runs_without_resolving_oxipng(self):
         heic_path = self.root / "source.heic"
         Image.new("RGB", (8, 8), "navy").save(heic_path, "PNG")
