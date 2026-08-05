@@ -1,3 +1,4 @@
+import io
 import os
 import shutil
 import subprocess
@@ -37,6 +38,70 @@ class ConverterTests(unittest.TestCase):
             return subprocess.CompletedProcess(command, returncode, "", "optimizer error" if returncode else "")
 
         return mock.patch.object(converter.subprocess, "run", side_effect=run)
+
+    def test_interactive_progress_reuses_one_status_line(self):
+        output = io.StringIO()
+        reporter = converter.ProgressReporter(output, interactive=True)
+        reporter.start_phase("Converting", 3, 5)
+
+        reporter.update(1, "Speed: 1.0 MB/s")
+        reporter.update(2, "Speed: 1.5 MB/s")
+        reporter.update(3, "Speed: 2.0 MB/s")
+        reporter.finish_phase()
+
+        rendered = output.getvalue()
+        self.assertEqual(rendered.count("\n"), 1)
+        self.assertEqual(rendered.count("\r"), 3)
+        self.assertIn("Converting: 100.0% (3/3) | Speed: 2.0 MB/s", rendered)
+
+    def test_redirected_progress_is_limited_to_five_lines_across_phases(self):
+        output = io.StringIO()
+        reporter = converter.ProgressReporter(output, interactive=False)
+        conversion_budget, optimization_budget = converter.allocate_progress_line_budgets(True, True)
+
+        reporter.start_phase("Converting", 6, conversion_budget)
+        for completed in range(1, 7):
+            reporter.update(completed, "Speed: 2.0 MB/s")
+        reporter.finish_phase()
+        reporter.start_phase("Optimizing PNGs", 7, optimization_budget)
+        for completed in range(1, 8):
+            reporter.update(completed, "Space saved: 1.00 MB")
+        reporter.finish_phase()
+
+        lines = output.getvalue().splitlines()
+        self.assertEqual(len(lines), 5)
+        self.assertEqual(sum(line.startswith("Converting:") for line in lines), 2)
+        self.assertEqual(sum(line.startswith("Optimizing PNGs:") for line in lines), 3)
+        self.assertIn("Converting: 100.0% (6/6)", lines[1])
+        self.assertIn("Optimizing PNGs: 100.0% (7/7)", lines[-1])
+
+    def test_single_phase_progress_gets_five_line_budget_without_duplicates(self):
+        conversion_budget, optimization_budget = converter.allocate_progress_line_budgets(True, False)
+        self.assertEqual((conversion_budget, optimization_budget), (5, 0))
+
+        output = io.StringIO()
+        reporter = converter.ProgressReporter(output, interactive=False)
+        reporter.start_phase("Converting", 3, conversion_budget)
+        for completed in range(1, 4):
+            reporter.update(completed)
+            reporter.update(completed)
+        reporter.finish_phase()
+
+        lines = output.getvalue().splitlines()
+        self.assertEqual(len(lines), 3)
+        self.assertEqual(lines[-1], "Converting: 100.0% (3/3)")
+        self.assertEqual(len(lines), len(set(lines)))
+
+    def test_optimization_only_and_empty_progress_budgets(self):
+        self.assertEqual(converter.allocate_progress_line_budgets(False, True), (0, 5))
+        self.assertEqual(converter.allocate_progress_line_budgets(False, False), (0, 0))
+
+        output = io.StringIO()
+        reporter = converter.ProgressReporter(output, interactive=False)
+        reporter.start_phase("Optimizing PNGs", 0, 5)
+        reporter.update(0)
+        reporter.finish_phase()
+        self.assertEqual(output.getvalue(), "")
 
     def test_scan_png_files_is_recursive_and_excludes_archive(self):
         included = self.root / "nested" / "photo.PNG"

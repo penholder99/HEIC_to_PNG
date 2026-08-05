@@ -25,7 +25,7 @@ except ImportError:
 
 
 CONVERTED_FOLDER_NAME = "Converted HEIC"
-PROGRESS_INTERVAL = 5
+MAX_PROGRESS_LINES = 5
 CPU_COUNT = max(os.cpu_count() or 1, 1)
 MAX_WORKERS = CPU_COUNT
 MIN_OXIPNG_VERSION = (10, 0, 0)
@@ -63,6 +63,83 @@ class RunStatistics:
     png_original_bytes: int = 0
     png_final_bytes: int = 0
     png_bytes_saved: int = 0
+
+
+class ProgressReporter:
+    def __init__(self, stream=None, interactive: bool | None = None):
+        self.stream = sys.stdout if stream is None else stream
+        if interactive is None:
+            try:
+                interactive = self.stream.isatty()
+            except (AttributeError, OSError):
+                interactive = False
+        self.interactive = interactive
+        self.phase_label = ""
+        self.total = 0
+        self.line_budget = 0
+        self.next_checkpoint = 1
+        self.last_completed = -1
+        self.active_line = False
+        self.previous_length = 0
+
+    def start_phase(self, label: str, total: int, line_budget: int) -> None:
+        self.finish_phase()
+        self.phase_label = label
+        self.total = max(total, 0)
+        self.line_budget = min(max(line_budget, 0), self.total)
+        self.next_checkpoint = 1
+        self.last_completed = -1
+
+    def update(self, completed: int, detail: str = "") -> None:
+        if self.total <= 0 or completed == self.last_completed:
+            return
+
+        completed = min(max(completed, 0), self.total)
+        progress = (completed / self.total) * 100
+        message = f"{self.phase_label}: {progress:.1f}% ({completed:,}/{self.total:,})"
+        if detail:
+            message += f" | {detail}"
+
+        if self.interactive:
+            padding = " " * max(self.previous_length - len(message), 0)
+            self.stream.write(f"\r{message}{padding}")
+            self.stream.flush()
+            self.previous_length = len(message)
+            self.active_line = True
+            self.last_completed = completed
+            return
+
+        if self.line_budget <= 0 or self.next_checkpoint > self.line_budget:
+            return
+        threshold = (self.next_checkpoint * self.total + self.line_budget - 1) // self.line_budget
+        if completed < threshold:
+            return
+
+        self.stream.write(f"{message}\n")
+        self.stream.flush()
+        self.last_completed = completed
+        while self.next_checkpoint <= self.line_budget:
+            threshold = (self.next_checkpoint * self.total + self.line_budget - 1) // self.line_budget
+            if threshold > completed:
+                break
+            self.next_checkpoint += 1
+
+    def finish_phase(self) -> None:
+        if self.interactive and self.active_line:
+            self.stream.write("\n")
+            self.stream.flush()
+        self.active_line = False
+        self.previous_length = 0
+
+
+def allocate_progress_line_budgets(has_conversion: bool, has_optimization: bool) -> tuple[int, int]:
+    if has_conversion and has_optimization:
+        return 2, 3
+    if has_conversion:
+        return MAX_PROGRESS_LINES, 0
+    if has_optimization:
+        return 0, MAX_PROGRESS_LINES
+    return 0, 0
 
 
 def resolve_oxipng(requested_path: str | None = None) -> str:
@@ -528,11 +605,16 @@ def main(directory_path: Path | None = None, oxipng_path: str | None = None) -> 
     print("\nScan Results:")
     print(f"HEIC files found: {total_heic_files:,}")
     print(f"Existing PNG files: {png_count:,}")
+    conversion_line_budget, optimization_line_budget = allocate_progress_line_budgets(
+        bool(total_heic_files), bool(png_count or total_heic_files)
+    )
+    progress_reporter = ProgressReporter()
 
     if total_heic_files:
         print("\nStarting conversion...")
         processed_count = 0
         processed_size = 0.0
+        progress_reporter.start_phase("Converting", total_heic_files, conversion_line_budget)
         with ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
             futures = {
                 executor.submit(convert_heic, file_entry, directory_path, converted_folder_path): file_entry
@@ -555,25 +637,26 @@ def main(directory_path: Path | None = None, oxipng_path: str | None = None) -> 
                 all_results.append(result)
                 processed_count += 1
                 processed_size += result.file_size_mb
-
-                if processed_count % PROGRESS_INTERVAL == 0 or processed_count == total_heic_files:
-                    elapsed = max(time.time() - start_time.timestamp(), 1)
-                    progress = (processed_count / total_heic_files) * 100
-                    print(
-                        f"Progress: {processed_count:,}/{total_heic_files:,} ({progress:.1f}%) "
-                        f"| Speed: {processed_size / elapsed:.1f} MB/s"
-                    )
+                elapsed = max(time.time() - start_time.timestamp(), 1)
+                progress_reporter.update(
+                    processed_count,
+                    f"Speed: {processed_size / elapsed:.1f} MB/s",
+                )
+        progress_reporter.finish_phase()
     else:
         print("No HEIC files found.")
 
     png_files = scan_png_files(directory_path)
     print(f"\nStarting maximum lossless optimization of {len(png_files):,} PNG file(s)...")
+    progress_reporter.start_phase("Optimizing PNGs", len(png_files), optimization_line_budget)
+    png_bytes_saved = 0
     for png_index, png_path in enumerate(png_files, start=1):
         optimization_result = optimize_png(png_path, oxipng_path)
         all_results.append(optimization_result)
-        if png_index % PROGRESS_INTERVAL == 0 or png_index == len(png_files):
-            saved_mb = sum(result.bytes_saved for result in all_results) / (1024 * 1024)
-            print(f"PNG progress: {png_index:,}/{len(png_files):,} | Space saved: {saved_mb:.2f} MB")
+        png_bytes_saved += optimization_result.bytes_saved
+        saved_mb = png_bytes_saved / (1024 * 1024)
+        progress_reporter.update(png_index, f"Space saved: {saved_mb:.2f} MB")
+    progress_reporter.finish_phase()
 
     statistics = summarize_results(all_results)
     try:
